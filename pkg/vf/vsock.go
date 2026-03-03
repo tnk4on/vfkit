@@ -4,12 +4,50 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/url"
 	"strconv"
 
 	"github.com/inetaf/tcpproxy"
 )
+
+// relayBufSize is the buffer size used for proxying data between
+// vsock and Unix socket connections. The default io.Copy uses 32KB
+// which causes excessive context switches for large tensor transfers.
+// 1MB significantly reduces overhead for RPC GPU workloads.
+const relayBufSize = 1024 * 1024 // 1 MB
+
+// bufferedDialProxy is a replacement for tcpproxy.DialProxy that uses
+// larger buffers for data relay via io.CopyBuffer instead of io.Copy.
+type bufferedDialProxy struct {
+	Addr        string
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+func (dp *bufferedDialProxy) HandleConn(src net.Conn) {
+	ctx := context.Background()
+	dst, err := dp.DialContext(ctx, "tcp", dp.Addr)
+	if err != nil {
+		log.Printf("bufferedDialProxy: dial %s failed: %v", dp.Addr, err)
+		src.Close()
+		return
+	}
+	defer dst.Close()
+	defer src.Close()
+
+	errc := make(chan error, 2)
+	go bufferedProxyCopy(errc, dst, src)
+	go bufferedProxyCopy(errc, src, dst)
+	<-errc
+	<-errc
+}
+
+func bufferedProxyCopy(errc chan<- error, dst, src net.Conn) {
+	buf := make([]byte, relayBufSize)
+	_, err := io.CopyBuffer(dst, src, buf)
+	errc <- err
+}
 
 func ExposeVsock(vm *VirtualMachine, port uint32, vsockPath string, listen bool) (io.Closer, error) {
 	if listen {
@@ -53,7 +91,7 @@ func connectVsock(vm *VirtualMachine, port uint32, vsockPath string) (io.Closer,
 		}
 	}
 
-	proxy.AddRoute(fmt.Sprintf("unix://:%s", vsockPath), &tcpproxy.DialProxy{
+	proxy.AddRoute(fmt.Sprintf("unix://:%s", vsockPath), &bufferedDialProxy{
 		Addr: fmt.Sprintf("vsock:%d", port),
 		// when there's a connection to the unix socket listener, connect to the specified vsock port
 		DialContext: func(_ context.Context, _, addr string) (conn net.Conn, e error) {
@@ -98,7 +136,7 @@ func listenVsock(vm *VirtualMachine, port uint32, vsockPath string) (io.Closer, 
 		}
 	}
 
-	proxy.AddRoute(fmt.Sprintf("vsock://:%d", port), &tcpproxy.DialProxy{
+	proxy.AddRoute(fmt.Sprintf("vsock://:%d", port), &bufferedDialProxy{
 		Addr: fmt.Sprintf("unix:%s", vsockPath),
 		// when there's a connection to the vsock listener, connect to the provided unix socket
 		DialContext: func(ctx context.Context, _, addr string) (conn net.Conn, e error) {
